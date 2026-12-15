@@ -361,14 +361,24 @@ PLATFORMS: dict[str, dict] = {
         # 代理链路冷启动 + X 首页重，默认 10s 导航超时太短
         "login_navigation_timeout_ms": 30000,
         "media_optional": True,  # 纯文字推文合法；图/视频可选（取第一个媒体文件）
-        # 已登录标志：左侧导航底部账号切换按钮只在登录后渲染；data-testid 是 X 上最稳定的锚点
-        "login_check": "[data-testid='SideNav_AccountSwitcher_Button']",
+        # 已登录标志：SideNav 账号切换钮最稳，但布局/遮罩下常 is_visible 假阴性 → 多选择器 OR + cookie/home 兜底
+        "login_check": ("[data-testid='SideNav_AccountSwitcher_Button'], "
+                        "[data-testid='SideNav_AccountSwitcher_Overflow_Button'], "
+                        "[data-testid='AppTabBar_Profile_Link']"),
         "login_strict": True,
+        # home（或等价）+ 会话 cookie 可在 SideNav 不可见时仍判成功（fork：修窗口登录假阴性）
+        "login_session_cookies": ("auth_token", "ct0"),
+        "login_success_url_prefixes": ("https://x.com/home", "https://twitter.com/home"),
+        "login_host_aliases": ("x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"),
+        # 到达 /home 后给较短成功确认窗（cookie/DOM 应秒级命中；勿再空耗满超时）
+        "window_login_success_grace_s": 90,
         "logged_out_selector": "[data-testid='loginButton'], a[href='/i/flow/login'], a[href='/login']",
         "whoami_url": "https://x.com/home",
         # 账号切换按钮里第一个 div[dir] 是显示名（第二个是 @handle）；头像是按钮内 img
-        "me_name_selector": "[data-testid='SideNav_AccountSwitcher_Button'] div[dir] span",
-        "me_avatar_selector": "[data-testid='SideNav_AccountSwitcher_Button'] img[src]",
+        "me_name_selector": ("[data-testid='SideNav_AccountSwitcher_Button'] div[dir] span, "
+                             "[data-testid='AppTabBar_Profile_Link'] span"),
+        "me_avatar_selector": ("[data-testid='SideNav_AccountSwitcher_Button'] img[src], "
+                               "[data-testid='AppTabBar_Profile_Link'] img[src]"),
         "steps": [
             {"action": "goto", "value": "https://x.com/compose/post"},
             {"action": "waitfor", "value": "45000",
@@ -1173,7 +1183,21 @@ def cmd_login(a) -> int:
     return _run_browser(a, headed=True, do_publish=False)
 
 
-_LOGIN_MARKERS = ("login", "signin", "passport", "/account/")
+# 路径级登录标记（只匹配 path；host 见 _LOGIN_HOST_MARKERS）。
+# 旧版裸子串 "login" 会把 x.com/.../onboarding?mode=login / verify_code 整段判未登录，吃光窗口超时。
+_LOGIN_PATH_MARKERS = (
+    "/i/flow/login",
+    "/login",       # /login、/login.html、…/flow/login
+    "login.html",
+    "/signin",
+    "signin",
+    "/account/",
+)
+_LOGIN_HOST_MARKERS = (
+    "passport",     # 快手 passport 域
+)
+# 兼容旧断言/外部引用：语义以 _url_has_login_marker 为准（path+host，忽略 query）
+_LOGIN_MARKERS = _LOGIN_PATH_MARKERS + _LOGIN_HOST_MARKERS
 
 # 视频文件扩展名（视频流程平台的媒体类型校验用）
 VIDEO_EXTS = {".mp4", ".mov", ".flv", ".mkv", ".avi", ".webm", ".m4v", ".wmv", ".ts", ".mpeg", ".mpg"}
@@ -1181,6 +1205,76 @@ VIDEO_EXTS = {".mp4", ".mov", ".flv", ".mkv", ".avi", ".webm", ".m4v", ".wmv", "
 # 登录轮询：间隔 1s（原 2s，成功检测延迟减半）；每 N 轮用辅助页深探一次
 _LOGIN_POLL_MS = 1000
 _LOGIN_PROBE_EVERY = 3
+
+
+def _url_has_login_marker(url: str) -> bool:
+    """URL 是否落在登录/鉴权流。只看 path + host，忽略 query（如 ?mode=login）。"""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urlparse(raw.lower())
+    except Exception:
+        low = raw.lower()
+        return any(m in low for m in _LOGIN_MARKERS)
+    path = parsed.path or ""
+    host = (parsed.hostname or "").lower()
+    if any(m in host for m in _LOGIN_HOST_MARKERS):
+        return True
+    return any(m in path for m in _LOGIN_PATH_MARKERS)
+
+
+def _context_cookie_names(page_or_context) -> set[str]:
+    """从 Page 或 BrowserContext 收集 cookie 名。"""
+    try:
+        if hasattr(page_or_context, "context"):
+            cookies = page_or_context.context.cookies()
+        else:
+            cookies = page_or_context.cookies()
+        return {c.get("name", "") for c in cookies if isinstance(c, dict)}
+    except Exception:
+        return set()
+
+
+def _has_login_session_cookies(page_or_context, cfg: dict) -> bool:
+    needed = cfg.get("login_session_cookies") or ()
+    if not needed:
+        return False
+    names = _context_cookie_names(page_or_context)
+    return all(n in names for n in needed)
+
+
+def _url_matches_success_prefixes(url: str, cfg: dict) -> bool:
+    prefixes = cfg.get("login_success_url_prefixes") or ()
+    if not prefixes:
+        return False
+    u = (url or "").lower().rstrip("/")
+    for prefix in prefixes:
+        base = str(prefix).lower().rstrip("/")
+        if u == base or u.startswith(base + "/") or u.startswith(base + "?"):
+            return True
+    return False
+
+
+def _is_platform_host(url: str, cfg: dict) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    aliases = {h.lower() for h in (cfg.get("login_host_aliases") or ()) if h}
+    for key in ("whoami_url", "login_probe_url", "login_url", "publish_url"):
+        ref = cfg.get(key)
+        if not ref:
+            continue
+        try:
+            rh = (urlparse(ref).hostname or "").lower()
+        except Exception:
+            rh = ""
+        if rh:
+            aliases.add(rh)
+    return host in aliases
 
 
 def _navigate_login(page, destination: str, timeout_ms: int = 10000) -> None:
@@ -1270,6 +1364,19 @@ def _authenticated_account(browser, cfg: dict) -> dict | None:
                     "avatar_url": data.get("avatar_large") or ""}
         except Exception:
             return None
+    if cfg.get("profile") == "TwitterXProfile":
+        # X 无稳定公开 whoami；会话 cookie auth_token+ct0（+可选 twid）即登录旁路。
+        # SideNav DOM 假阴性时仍可让 window 登录 / 发布预检写 success。
+        try:
+            cookies = {c.get("name", ""): (c.get("value") or "")
+                       for c in browser.cookies() if isinstance(c, dict)}
+            if not (cookies.get("auth_token") and cookies.get("ct0")):
+                return None
+            twid = (cookies.get("twid") or "").strip()
+            uid = twid[2:] if twid.startswith("u=") else twid
+            return {"id": uid or "session", "name": "", "avatar_url": ""}
+        except Exception:
+            return None
     if cfg.get("profile") != "ZhihuProfile":
         return None
     try:
@@ -1333,15 +1440,17 @@ def _refresh_login_qr(page, qr_out: Path, cfg: dict) -> bool:
 
 
 def _is_logged_in(page, cfg: dict) -> bool:
-    """判断是否已登录，可靠性顺序：URL 落在登录页 → 登出浮层可见 → 强选择器命中 → URL 启发式兜底。
+    """判断是否已登录，可靠性顺序：URL 落在登录页 → 登出浮层可见 → 强选择器命中
+    →（严格平台）会话 cookie + 成功 URL/站点旁路 → URL 启发式兜底。
     强选择器优先于 URL 启发式（快手实测：未登录会重定向到同域落地页，URL≠首页但其实未登录，
-    靠 URL 启发式会假阳性；配 login_strict 的平台不命中强选择器即判未登录）。"""
+    靠 URL 启发式会假阳性；配 login_strict 的平台默认不命中强选择器即判未登录——
+    但 X 等可配 login_session_cookies，避免单一 SideNav testid 假阴性）。"""
     try:
         url = (page.url or "").lower().rstrip("/")
     except Exception:
         url = ""
-    # 1. URL 明确在登录/验证页（视频号→login.html、知乎→signin，实测）
-    if any(m in url for m in _LOGIN_MARKERS):
+    # 1. URL 明确在登录/验证页（路径级标记；视频号→login.html、知乎→signin，实测）
+    if _url_has_login_marker(url):
         return False
     # 2. 登出浮层/二维码可见 → 未登录（快手停在发布页但弹登录浮层，实测）
     out_sel = cfg.get("logged_out_selector")
@@ -1366,8 +1475,15 @@ def _is_logged_in(page, cfg: dict) -> bool:
                     return True
             except Exception:
                 pass
-        # 配了 login_check 却都不命中：严格平台（快手：同域落地页 URL 区分不了）直接判未登录
+        # 配了 login_check 却都不命中：严格平台默认未登录；有会话 cookie 配置时走旁路
         if cfg.get("login_strict"):
+            if cfg.get("login_session_cookies") and _has_login_session_cookies(page, cfg):
+                # 优先：明确成功 URL（如 x.com/home）
+                if _url_matches_success_prefixes(url, cfg):
+                    return True
+                # 次选：已离开登录流且仍在平台域（cookie 齐备 ≈ 已登录会话）
+                if _is_platform_host(url, cfg):
+                    return True
             return False
     # 4. URL 启发式兜底（非严格平台）：已离开登录入口页且无登录标记 → 已登录
     login_url = cfg["login_url"].lower().rstrip("/")
@@ -1413,7 +1529,7 @@ def _probe_publish_auth(page, cfg: dict) -> str:
     if not isinstance(r, dict) or r.get("error"):
         return "unknown"
     final = (r.get("finalUrl") or "").lower()
-    if r.get("redirected") and any(m in final for m in _LOGIN_MARKERS):
+    if r.get("redirected") and _url_has_login_marker(final):
         return "expired"
     if r.get("status") in (401, 403):
         return "expired"
@@ -1451,7 +1567,7 @@ def _settle_login(page, cfg: dict, max_ms: int = 7000) -> None:
             u = (page.url or "").lower()
         except Exception:
             u = ""
-        if any(m in u for m in _LOGIN_MARKERS):
+        if _url_has_login_marker(u):
             return  # 已跳到登录/验证页 → 明确未登录
         for s in checks:
             try:
@@ -1705,12 +1821,17 @@ def cmd_login_qr(a) -> int:
                     f"请在运行 Easel 的电脑弹出的浏览器窗口里登录 {cfg['name']}，完成后窗口会自动关闭。该方式需要图形桌面。")
                 print(f"🪟 {cfg['name']} 请在弹出的浏览器窗口完成登录…", file=sys.stderr)
                 deadline = time.time() + timeout_s
+                left_flow_at = None
+                grace_s = float(cfg.get("window_login_success_grace_s") or 0)
                 while time.time() < deadline:
                     try:
                         if not browser.pages:
                             login_state.write_status(sf, "expired", "登录窗口已关闭，请重新发起登录")
                             return 1
-                        if any(_is_logged_in(candidate, cfg) for candidate in browser.pages):
+                        pages = list(browser.pages)
+                        # cookie/API 旁路与 DOM 判定并列（X：auth_token+ct0 可在 SideNav 不可见时成功）
+                        if (_authenticated_account(browser, cfg) is not None
+                                or any(_is_logged_in(candidate, cfg) for candidate in pages)):
                             browser.close()
                             browser = None
                             login_state.write_status(sf, "success", "登录成功")
@@ -1720,6 +1841,14 @@ def cmd_login_qr(a) -> int:
                             except OSError:
                                 pass
                             return 0
+                        # 到达成功 URL（如 /home）后收紧剩余等待：cookie/DOM 应很快命中
+                        if grace_s and left_flow_at is None:
+                            if any(_url_matches_success_prefixes(getattr(c, "url", "") or "", cfg)
+                                   for c in pages):
+                                left_flow_at = time.time()
+                                deadline = min(deadline, left_flow_at + grace_s)
+                                print(f"ℹ️ {cfg['name']} 已离开登录流，成功确认窗 {grace_s:.0f}s",
+                                      file=sys.stderr)
                     except Exception:
                         # 用户手动关了窗口/页面崩溃 → 明确终态，别让前端无限转圈
                         login_state.write_status(sf, "expired", "登录窗口已关闭，请重新发起登录")
@@ -1807,7 +1936,7 @@ def cmd_login_qr(a) -> int:
                             except Exception:
                                 channels_probe.close()
                                 channels_probe = None
-                    elif any(m in cur for m in _LOGIN_MARKERS) or cfg.get("login_probe_url"):
+                    elif _url_has_login_marker(cur) or cfg.get("login_probe_url"):
                         if _probe_logged_in(browser, cfg):
                             confirmed = True
                             break
@@ -1919,14 +2048,16 @@ def cmd_whoami(a) -> int:
                 account = _authenticated_account(browser, cfg)
                 if account is not None:
                     result.update(loggedIn=True, **_account_identity(account))
-                    print(json.dumps(result, ensure_ascii=False))
-                    return 0
+                    # cookie 旁路（如 X）可能无昵称：有 me_* 选择器时再进页补 identity
+                    if result.get("name") or not (cfg.get("me_name_selector") or cfg.get("me_avatar_selector")):
+                        print(json.dumps(result, ensure_ascii=False))
+                        return 0
                 _navigate_login(page, cfg.get("whoami_url") or cfg.get("login_probe_url") or cfg["publish_url"])
                 if cfg.get("profile") == "ChannelsProfile":
                     _settle_channels_account(page, browser)
                 else:
                     _settle_login(page, cfg, max_ms=7000)
-                account = _authenticated_account(browser, cfg) if cfg.get("profile") == "ChannelsProfile" else None
+                account = _authenticated_account(browser, cfg)
                 logged = account is not None or _is_logged_in(page, cfg)
                 # 外壳判已登录后，再探发布子系统鉴权：外壳 token 活着但发布 token 已死时翻成未登录
                 if logged and cfg.get("login_probe"):
@@ -1939,7 +2070,7 @@ def cmd_whoami(a) -> int:
                 if logged:
                     result.update(_account_identity(account) if account else _visible_account_identity(page, cfg))
                 elif cfg.get("profile") == "ChannelsProfile":
-                    login_url = any(marker in (page.url or "").lower() for marker in _LOGIN_MARKERS)
+                    login_url = _url_has_login_marker(page.url or "")
                     login_visible = any(element.is_visible() for selector in cfg["logged_out_selector"].split(",")
                                         for element in page.query_selector_all(selector.strip()))
                     if not login_url and not login_visible:
@@ -1981,7 +2112,15 @@ def cmd_selftest(_a) -> int:
     # 登录轮询提速 + 深探（快手扫码后停在 passport 不自跳的修复）
     assert _LOGIN_POLL_MS <= 1000, "轮询间隔应 ≤1s（成功检测延迟）"
     assert _LOGIN_PROBE_EVERY >= 1 and callable(_probe_logged_in)
-    assert "passport" in _LOGIN_MARKERS, "passport 应在登录标记内（快手 passport 扫码页）"
+    assert "passport" in _LOGIN_HOST_MARKERS, "passport 应在 host 登录标记内（快手 passport 扫码页）"
+    assert "login" not in _LOGIN_PATH_MARKERS, "勿用裸 login 子串（会误伤 ?mode=login）"
+    assert callable(_url_has_login_marker)
+    assert _url_has_login_marker("https://x.com/i/flow/login")
+    assert _url_has_login_marker("https://channels.weixin.qq.com/login.html")
+    assert _url_has_login_marker("https://passport.kuaishou.com/pc/account/login/?sid=kuaishou.web.cp.api")
+    assert not _url_has_login_marker("https://x.com/i/onboarding/web?mode=login")
+    assert not _url_has_login_marker("https://x.com/home")
+    assert callable(_has_login_session_cookies) and callable(_url_matches_success_prefixes)
     # 二维码打分：base64 img > canvas > 普通方图；非正方/过小/过大剔除（用轻量假元素离线测）
     class _FakeEl:
         def __init__(self, box, tag="div", src=""):
@@ -2069,12 +2208,18 @@ def cmd_selftest(_a) -> int:
     assert callable(_capture_qr), "缺 _capture_qr（iframe 感知的二维码截取）"
     # SPA 客户端跳转落定后再判登录态（修视频号未跳转期 URL 启发式误报已登录的假阳性）
     assert callable(_settle_login), "缺 _settle_login（判登录态前等客户端跳转落定）"
-    # X（国际站）：窗口登录模式 + 代理声明 + 媒体规则
+    # X（国际站）：窗口登录模式 + 代理声明 + 媒体规则 + 登录判定旁路
     tx = PLATFORMS["twitter-x"]
     assert tx.get("login_mode") == "window" and tx.get("needs_proxy") is True, \
         "X 无扫码登录，须窗口模式 + needs_proxy"
     assert tx.get("media_optional") is True, "X 纯文字推文合法，媒体应为可选"
     assert any(s.get("needs_media") for s in tx["steps"]), "X 的附件等待步应标 needs_media（无媒体时跳过）"
+    assert "auth_token" in (tx.get("login_session_cookies") or ()) and "ct0" in tx["login_session_cookies"], \
+        "X 应配 auth_token+ct0 会话 cookie 旁路（SideNav 假阴性）"
+    assert any("home" in p for p in (tx.get("login_success_url_prefixes") or ())), \
+        "X 应配 /home 成功 URL 前缀"
+    assert float(tx.get("window_login_success_grace_s") or 0) > 0, "X 窗口登录应有离开 flow 后的成功确认窗"
+    assert "AppTabBar_Profile_Link" in (tx.get("login_check") or ""), "X login_check 应含 Profile 兜底选择器"
     # 代理路由：国内平台强制直连，国际站按环境变量走显式代理或系统代理
     assert "--no-proxy-server" in _launch_kwargs(PLATFORMS["zhihu"], "zhihu")["args"]
     # 与项目 .env 隔离：已配代理的机器上「未配代理回退系统代理」分支断言会失真
